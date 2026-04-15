@@ -5,6 +5,9 @@
 #include <SPIFFS.h>
 #include <WebServer.h>
 #include <FS.h>
+#include <Unit_Sonic.h>
+
+SONIC_I2C sensor;
 
 String cfg_ssid = "";
 String cfg_password = "";
@@ -29,15 +32,83 @@ const unsigned long manualDuration = 10000; // keep red background for 10s after
 uint16_t currentBgColor = BLACK;
 bool hasFetched = false;
 
+// fetch task control
+volatile bool fetchInProgress = false;
+const unsigned long drawInterval = 100; // ms between screen draws
+unsigned long lastDraw = 0;
+
 String occupancy = "Unknown";
 String reservation = "Unknown";
+
+// forward declarations
+void appendLog(const String &s);
+
+// latest sensor reading (mm)
+float latestDistanceMm = 0.0f;
+
+// posting control
+unsigned long lastPostMillis = 0;
+const unsigned long postCooldown = 5000; // ms between posts to avoid spamming
+String lastPostedState = "";
+
+// Async POST task: pvParameter is a heap-allocated null-terminated char* with status text
+void postTask(void *pvParameter) {
+  char *c = (char *)pvParameter;
+  String state = String(c);
+  free(c);
+
+  if (WiFi.status() != WL_CONNECTED) {
+    appendLog("POST skipped: WiFi not connected");
+    vTaskDelete(NULL);
+    return;
+  }
+
+  HTTPClient http;
+  String url = String(cfg_baseUrl) + "/api/device/occupancy";
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  String body = "{\"occupancyStatus\":\"" + state + "\"}";
+  int httpCode = http.POST(body);
+  if (httpCode > 0) {
+    String resp = http.getString();
+    appendLog("POST " + state + " code:" + String(httpCode) + " resp:" + resp);
+  } else {
+    appendLog("POST " + state + " failed: " + http.errorToString(httpCode));
+  }
+  http.end();
+
+  vTaskDelete(NULL);
+}
+
+// Queue a POST in a background FreeRTOS task (non-blocking)
+void postStatusAsync(const String &state) {
+  unsigned long now = millis();
+  if (now - lastPostMillis < postCooldown) {
+    appendLog("Post suppressed due to cooldown: " + state);
+    return;
+  }
+  lastPostMillis = now;
+  lastPostedState = state;
+  // allocate c-string for task
+  char *buf = (char *)malloc(state.length() + 1);
+  if (!buf) {
+    appendLog("Failed to allocate memory for post task");
+    return;
+  }
+  strcpy(buf, state.c_str());
+  BaseType_t ok = xTaskCreate(postTask, "postTask", 4096, buf, 1, NULL);
+  if (ok != pdPASS) {
+    appendLog("Failed to create post task");
+    free(buf);
+  }
+}
 
 void printLocalTime() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo)) {
     // clear and show placeholder using current background
     M5.Lcd.fillRect(0, 0, 160, 32, currentBgColor);
-    M5.Lcd.setCursor(0, 0);
+    M5.Lcd.setCursor(0, 0, 2);
     M5.Lcd.setTextColor(BLACK);
     M5.Lcd.print("Time: --:--:--");
     return;
@@ -45,7 +116,7 @@ void printLocalTime() {
   char buf[32];
   strftime(buf, sizeof(buf), "%H:%M:%S", &timeinfo); // print only time to avoid wrapping
   M5.Lcd.fillRect(0, 0, 160, 32, currentBgColor);
-  M5.Lcd.setCursor(0, 0);
+  M5.Lcd.setCursor(0, 0, 2);
   M5.Lcd.setTextColor(BLACK);
   M5.Lcd.print(buf);
 }
@@ -178,7 +249,7 @@ String extractJsonValue(const String &payload, const char *key) {
 
 void fetchSeatStatus() {
   HTTPClient http;
-  String url = String(cfg_baseUrl) + "/api/seat-status";
+  String url = String(cfg_baseUrl) + "/api/device/seat-status";
   http.begin(url);
   int httpCode = http.GET();
   if (httpCode > 0) {
@@ -194,6 +265,13 @@ void fetchSeatStatus() {
     appendLog("GET failed: " + http.errorToString(httpCode));
   }
   http.end();
+}
+
+// Background fetch task (non-blocking wrapper)
+void fetchTask(void *pvParameter) {
+  fetchSeatStatus();
+  fetchInProgress = false;
+  vTaskDelete(NULL);
 }
 
 void postOccupied() {
@@ -217,20 +295,29 @@ void postOccupied() {
   http.end();
 }
 
+// 添加这个函数在 drawScreen 之前
+String getTimeString() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    return "--:--:--";
+  }
+  char buf[32];
+  strftime(buf, sizeof(buf), "%H:%M:%S", &timeinfo);
+  return String(buf);
+}
+
+
+
+
 void drawScreen() {
-  // determine background color according to priority:
-  // 1) manual occupied (recent button press) -> red
-  // 2) reserved -> yellow
-  // 3) not reserved -> green
+  // determine background color
   uint16_t bg;
   unsigned long now = millis();
   if (manualOccupied && now - manualSetMillis < manualDuration) {
     bg = RED;
   } else if (occupancy.equalsIgnoreCase("Occupied")) {
-    // server-reported occupancy should also be shown as red
     bg = RED;
   } else if (!hasFetched) {
-    // before first fetch, show green
     bg = GREEN;
   } else if (reservation.equalsIgnoreCase("Reserved")) {
     bg = YELLOW;
@@ -240,26 +327,44 @@ void drawScreen() {
   currentBgColor = bg;
 
   M5.Lcd.fillScreen(bg);
-  // text always black as requested
   M5.Lcd.setTextColor(BLACK);
 
-  // time
+  // Top: time
   M5.Lcd.setTextSize(2);
-  M5.Lcd.setCursor(0, 0);
-  printLocalTime();
+  M5.Lcd.setCursor(8, 6, 2);
+  M5.Lcd.print(getTimeString());
 
-  // status
-  M5.Lcd.setTextSize(1);
-  M5.Lcd.setCursor(0, 30);
-  M5.Lcd.printf("Occupancy: %s", occupancy.c_str());
-  M5.Lcd.setCursor(0, 45);
-  M5.Lcd.printf("Reservation: %s", reservation.c_str());
+  // Next: distance (same text size)
+  M5.Lcd.setTextSize(2);
+  String distText;
+  if (latestDistanceMm > 20 && latestDistanceMm < 40000) {
+    float d_cm = latestDistanceMm / 10.0f;
+    char dbuf[32];
+    if (d_cm >= 100.0f) snprintf(dbuf, sizeof(dbuf), "%.0f cm", d_cm);
+    else snprintf(dbuf, sizeof(dbuf), "%.1f cm", d_cm);
+    distText = String(dbuf);
+  } else {
+    distText = "-- cm";
+  }
+  M5.Lcd.setCursor(8, 30, 2);
+  M5.Lcd.print(distText);
+
+  // Next: occupancy
+  M5.Lcd.setTextSize(2);
+  M5.Lcd.setCursor(8, 54, 2);
+  M5.Lcd.print(String("Occ: ") + occupancy);
+
+  // Next: reservation
+  M5.Lcd.setCursor(8, 78, 2);
+  M5.Lcd.print(String("Resv: ") + reservation);
 }
 
 void setup() {
   Serial.begin(115200);
   M5.begin();
   M5.Lcd.setRotation(3);
+  sensor.begin();
+
   // init SPIFFS and load saved config
   if (!SPIFFS.begin(true)) {
     appendLog("SPIFFS mount failed");
@@ -272,7 +377,7 @@ void setup() {
   M5.Lcd.fillScreen(BLACK);
   M5.Lcd.setTextColor(WHITE);
   M5.Lcd.setTextSize(2);
-  M5.Lcd.setCursor(0, 0);
+  M5.Lcd.setCursor(0, 0, 2);
   M5.Lcd.print("Connecting WiFi");
 
   // try connect to saved wifi
@@ -291,7 +396,7 @@ void setup() {
 
   if (WiFi.status() == WL_CONNECTED) {
     M5.Lcd.fillScreen(BLACK);
-    M5.Lcd.setCursor(0, 0);
+    M5.Lcd.setCursor(0, 0, 2);
     M5.Lcd.println("CONNECTED");
     appendLog("Connected to WiFi: " + WiFi.SSID());
     // start server in STA mode
@@ -309,7 +414,7 @@ void setup() {
     WiFi.softAP(apName.c_str(), "12345678");
     IPAddress apIP = WiFi.softAPIP();
     M5.Lcd.fillScreen(BLACK);
-    M5.Lcd.setCursor(0, 0);
+    M5.Lcd.setCursor(0, 0, 2);
     M5.Lcd.printf("AP:%s\nIP:%s", apName.c_str(), apIP.toString().c_str());
     appendLog("Started AP: " + apName + " IP: " + apIP.toString());
     // start server on AP
@@ -327,34 +432,66 @@ void loop() {
 
   // handle web server requests
   server.handleClient();
-
-  if (M5.BtnA.wasReleased()) {
-    Serial.println("Button pressed: posting occupied");
-    // set manual occupied flag so UI turns red immediately
+  // update latest sensor reading (non-blocking)
+  // latestDistanceMm is global and used by drawScreen()
+  latestDistanceMm = sensor.getDistance();
+  // sensor-trigger: if measured < 50 cm, post Occupied (non-blocking)
+  float d_cm = latestDistanceMm / 10.0f; // sensor returns mm
+  if (d_cm > 0 && d_cm < 50.0f) {
+    // keep UI showing occupied while sensor detects presence
     manualOccupied = true;
     manualSetMillis = millis();
-    postOccupied();
-    // fetch latest status from server and refresh display
-    fetchSeatStatus();
+    // only post when cooldown elapsed and state changed
+    if ((millis() - lastPostMillis >= postCooldown) && lastPostedState != "Occupied") {
+      appendLog("Sensor: triggering Occupied (" + String(d_cm) + " cm)");
+      postStatusAsync("Occupied");
+    }
+  } else if (d_cm >= 50.0f) {
+    // sensor reports no presence: behave like button (post Free) but rate-limited
+    manualOccupied = false;
+    manualSetMillis = millis();
+    if ((millis() - lastPostMillis >= postCooldown) && lastPostedState != "Free") {
+      appendLog("Sensor: triggering Free (" + String(d_cm) + " cm)");
+      postStatusAsync("Free");
+    }
+  }
+
+  // Button: post Free (non-blocking clear)
+  if (M5.BtnA.wasReleased()) {
+    Serial.println("Button pressed: posting Free");
+    manualOccupied = false; // clear manual UI
+    manualSetMillis = millis();
+    postStatusAsync("Free");
+    // trigger a fresh fetch soon (non-blocking): reset timer so fetch happens immediately in next loop
+    lastFetch = 0;
     drawScreen();
   }
 
   unsigned long now = millis();
   if (now - lastFetch >= fetchInterval) {
     lastFetch = now;
-    fetchSeatStatus();
+    if (!fetchInProgress) {
+      fetchInProgress = true;
+      BaseType_t ok = xTaskCreate(fetchTask, "fetchTask", 4096, NULL, 1, NULL);
+      if (ok != pdPASS) {
+        appendLog("Failed to create fetch task");
+        fetchInProgress = false;
+      }
+    }
+  }
+
+  // redraw screen at a smooth rate
+  if (now - lastDraw >= drawInterval) {
+    lastDraw = now;
     drawScreen();
   }
-  // update time every second without touching status area
+  // update time marker (handled by drawScreen which runs every drawInterval)
   if (now - lastTimeUpdate >= timeInterval) {
     lastTimeUpdate = now;
-    M5.Lcd.setTextSize(2);
-    M5.Lcd.setTextColor(WHITE);
-    printLocalTime();
-    // if manual occupied expired, clear it and refresh screen
+    // only handle manual expiration here; drawing is centralized
     if (manualOccupied && (now - manualSetMillis >= manualDuration)) {
       manualOccupied = false;
-      drawScreen();
+      // drawScreen() will run on next draw interval
     }
   }
   delay(50);
